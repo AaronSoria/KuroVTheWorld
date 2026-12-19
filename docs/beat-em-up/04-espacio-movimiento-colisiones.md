@@ -5,6 +5,15 @@ los ejes, todo lo demás se complica: los golpes no conectan, los personajes se
 tapan mal y las sombras flotan. Este capítulo fija el modelo espacial y las
 colisiones mínimas.
 
+> **De dónde venimos.** En el capítulo 01 el jugador era un rectángulo con una
+> posición `(x, y)` en los pies. Aquí esa misma posición pasa a vivir en un plano
+> con profundidad y gana un *cuerpo* (una caja `AABB` alrededor de los pies). El
+> movimiento que escribiste no se tira: se le añaden paredes, una franja caminable
+> y empuje entre cuerpos. Como siempre en la guía, todo esto se prueba **con
+> rectángulos antes que con sprites**: las cajas son el juego real; el dibujo
+> bonito llega después. El ejemplo de la sección 10 junta todas estas piezas en un
+> programa que puedes ejecutar.
+
 ## 1. El modelo 2.5D
 
 Usa tres coordenadas:
@@ -478,21 +487,236 @@ suele ser menor de lo que parece.
 | El enemigo tiembla al empujar | Dos empujes por tick o falta de epsilon |
 | La sombra flota | Se usó `Z` como posición de suelo |
 
-## 10. Ejercicio del capítulo
+## 10. Ejemplo completo: cajas que se tocan
 
-1. Implementa `AABB`, `Body`, `BodyBox`, `Hurtbox` y `Hitbox.World`.
-2. Haz que el jugador camine en 4 direcciones, con diagonal normalizada.
-3. Limita la posición a una banda caminable y dibuja sus bordes.
-4. Añade un obstáculo rectangular y comprueba que se desliza por él.
-5. Añade dos enemigos y sepáralos con empuje suave.
-6. Implementa un ataque con hitbox activa durante 2 ticks y dibuja la caja.
-7. Comprueba con debug que un salto (`Z`) no golpea a un enemigo en el suelo.
-8. Escribe tests de `Overlaps`, normalización y `clampToBounds`.
+Este programa reúne el modelo espacial del capítulo: un jugador (con cuerpo
+`AABB`) que camina por una franja, se desliza contra una pared y empuja a un
+enemigo sin solaparse. Es el `update` del capítulo 01 con tres piezas nuevas —
+`AABB.Overlaps`, deslizamiento eje por eje y separación de cuerpos— y **se
+ejecuta tal cual**. Todo se dibuja como cajas: esa es la vista «de planta» con la
+que depurarás el resto del juego.
+
+```go
+package main
+
+import (
+	"fmt"
+	"image/color"
+	"log"
+	"math"
+
+	"github.com/hajimehoshi/ebiten/v2"
+	"github.com/hajimehoshi/ebiten/v2/ebitenutil"
+	"github.com/hajimehoshi/ebiten/v2/vector"
+)
+
+const (
+	screenWidth  = 480
+	screenHeight = 270
+
+	walkSpeed  = 2.5 // px/tick en X
+	depthSpeed = 2.0 // px/tick en Y (profundidad)
+)
+
+// AABB es una caja alineada a los ejes en el plano del suelo (X lateral, Y profundidad).
+type AABB struct{ MinX, MinY, MaxX, MaxY float64 }
+
+func (a AABB) Overlaps(b AABB) bool {
+	return a.MinX < b.MaxX && b.MinX < a.MaxX && a.MinY < b.MaxY && b.MinY < a.MaxY
+}
+
+// entity: (x, y) son los PIES. w es el ancho lateral del cuerpo; d, su profundidad.
+type entity struct {
+	x, y   float64
+	vx, vy float64
+	w, d   float64
+	facing int
+}
+
+func (e *entity) body() AABB {
+	hw, hd := e.w/2, e.d/2
+	return AABB{e.x - hw, e.y - hd, e.x + hw, e.y + hd}
+}
+
+// band es la franja caminable (profundidad mínima y máxima del suelo).
+type band struct{ minY, maxY float64 }
+
+type Game struct {
+	player entity
+	enemy  entity
+	wall   AABB
+	band   band
+	debug  bool
+}
+
+func newGame() *Game {
+	return &Game{
+		player: entity{x: 120, y: 200, w: 16, d: 14, facing: 1},
+		enemy:  entity{x: 300, y: 200, w: 16, d: 14, facing: -1},
+		wall:   AABB{MinX: 220, MinY: 150, MaxX: 240, MaxY: 230},
+		band:   band{minY: 150, maxY: 250},
+	}
+}
+
+func (g *Game) Update() error {
+	if !ebiten.IsFocused() {
+		return nil
+	}
+	// Mismo input que en el capítulo 01, ahora en el plano X/Y del suelo.
+	var dx, dy float64
+	if ebiten.IsKeyPressed(ebiten.KeyA) || ebiten.IsKeyPressed(ebiten.KeyArrowLeft) {
+		dx -= 1
+	}
+	if ebiten.IsKeyPressed(ebiten.KeyD) || ebiten.IsKeyPressed(ebiten.KeyArrowRight) {
+		dx += 1
+	}
+	if ebiten.IsKeyPressed(ebiten.KeyW) || ebiten.IsKeyPressed(ebiten.KeyArrowUp) {
+		dy -= 1
+	}
+	if ebiten.IsKeyPressed(ebiten.KeyS) || ebiten.IsKeyPressed(ebiten.KeyArrowDown) {
+		dy += 1
+	}
+	// Normaliza la diagonal (si no, es un 41 % más rápida).
+	if l := math.Hypot(dx, dy); l > 1 {
+		dx, dy = dx/l, dy/l
+	}
+	if dx > 0 {
+		g.player.facing = 1
+	} else if dx < 0 {
+		g.player.facing = -1
+	}
+
+	// 1. Mueve con deslizamiento contra la pared, eje por eje.
+	g.moveWithWall(&g.player, dx*walkSpeed, dy*depthSpeed)
+	// 2. Limita a la franja caminable y a la pantalla.
+	g.clamp(&g.player)
+	g.clamp(&g.enemy)
+	// 3. Separa cuerpos que se solapan (empuje suave).
+	g.separate(&g.player, &g.enemy)
+	g.clamp(&g.player)
+	g.clamp(&g.enemy)
+	return nil
+}
+
+func (g *Game) moveWithWall(e *entity, dx, dy float64) {
+	const eps = 0.01
+	e.x += dx
+	if e.body().Overlaps(g.wall) {
+		if dx > 0 {
+			e.x = g.wall.MinX - e.w/2 - eps
+		} else if dx < 0 {
+			e.x = g.wall.MaxX + e.w/2 + eps
+		}
+	}
+	e.y += dy
+	if e.body().Overlaps(g.wall) {
+		if dy > 0 {
+			e.y = g.wall.MinY - e.d/2 - eps
+		} else if dy < 0 {
+			e.y = g.wall.MaxY + e.d/2 + eps
+		}
+	}
+}
+
+func (g *Game) clamp(e *entity) {
+	hw := e.w / 2
+	e.x = math.Max(hw, math.Min(screenWidth-hw, e.x))
+	e.y = math.Max(g.band.minY, math.Min(g.band.maxY, e.y))
+}
+
+func (g *Game) separate(a, b *entity) {
+	ab, bb := a.body(), b.body()
+	if !ab.Overlaps(bb) {
+		return
+	}
+	ox := math.Min(ab.MaxX, bb.MaxX) - math.Max(ab.MinX, bb.MinX)
+	oy := math.Min(ab.MaxY, bb.MaxY) - math.Max(ab.MinY, bb.MinY)
+	if ox <= 0 || oy <= 0 {
+		return
+	}
+	if ox < oy { // empuja por el eje de menor solape
+		push := ox / 2
+		if a.x <= b.x {
+			a.x, b.x = a.x-push, b.x+push
+		} else {
+			a.x, b.x = a.x+push, b.x-push
+		}
+	} else {
+		push := oy / 2
+		if a.y <= b.y {
+			a.y, b.y = a.y-push, b.y+push
+		} else {
+			a.y, b.y = a.y+push, b.y-push
+		}
+	}
+}
+
+func drawBox(dst *ebiten.Image, b AABB, clr color.Color) {
+	vector.StrokeRect(dst, float32(b.MinX), float32(b.MinY),
+		float32(b.MaxX-b.MinX), float32(b.MaxY-b.MinY), 1, clr, false)
+}
+
+func (g *Game) Draw(screen *ebiten.Image) {
+	screen.Fill(color.RGBA{0x14, 0x16, 0x1c, 0xff})
+	// Franja caminable (verde tenue).
+	vector.StrokeRect(screen, 0, float32(g.band.minY), screenWidth,
+		float32(g.band.maxY-g.band.minY), 1, color.RGBA{0x30, 0x60, 0x30, 0xff}, false)
+	// Pared (amarillo relleno).
+	vector.DrawFilledRect(screen, float32(g.wall.MinX), float32(g.wall.MinY),
+		float32(g.wall.MaxX-g.wall.MinX), float32(g.wall.MaxY-g.wall.MinY),
+		color.RGBA{0x9a, 0x8a, 0x20, 0xff}, false)
+	// Cuerpos (azul jugador, rojo enemigo).
+	drawBox(screen, g.player.body(), color.RGBA{0x4a, 0xa3, 0xff, 0xff})
+	drawBox(screen, g.enemy.body(), color.RGBA{0xff, 0x5a, 0x5a, 0xff})
+	if g.debug {
+		ebitenutil.DebugPrint(screen, fmt.Sprintf(
+			"jugador pies (%.1f, %.1f)\nenemigo pies (%.1f, %.1f)",
+			g.player.x, g.player.y, g.enemy.x, g.enemy.y))
+	}
+}
+
+func (g *Game) Layout(w, h int) (int, int) { return screenWidth, screenHeight }
+
+func main() {
+	g := newGame()
+	g.debug = true
+	ebiten.SetWindowSize(screenWidth*2, screenHeight*2)
+	ebiten.SetWindowTitle("Cap 04 — cajas que se tocan")
+	if err := ebiten.RunGame(g); err != nil {
+		log.Fatal(err)
+	}
+}
+```
+
+Léelo de arriba abajo: `Update` deja claro el **orden** (mover → limitar →
+separar → volver a limitar), que es justo lo que advierte la sección 5. Juega con
+él y rompe cosas a propósito: resuelve X e Y a la vez y verás cómo el jugador se
+pega a la pared; quita el segundo `clamp` tras `separate` y verás cómo el empuje
+saca a alguien de la franja. Cada «error frecuente» de la sección 9 lo puedes
+reproducir aquí en diez segundos.
+
+## 11. Ejercicio del capítulo
+
+Parte del ejemplo de la sección 10 y amplíalo paso a paso:
+
+1. Añade la coordenada `Z` y un salto con gravedad (sección 3). El cuerpo ya no
+   colisiona mientras `Z` es grande; dibújalo subiendo en pantalla (`y - Z`) y deja
+   la sombra en el suelo.
+2. Separa `Hurtbox` del cuerpo y dibújala en otro color; hazla un poco más
+   generosa y comprueba a ojo la diferencia.
+3. Implementa `Hitbox.World` con `OffsetX` espejado por `Facing` y un ataque con la
+   hitbox activa durante 2 ticks; dibújala en rojo solo en esos ticks.
+4. Comprueba con el debug que un salto (`Z` alto) **no** golpea a un enemigo en el
+   suelo: ahí se ve por qué hace falta la comprobación en `Z`.
+5. Añade un segundo enemigo y confirma que la separación sigue siendo estable (sin
+   temblores) con tres cuerpos.
+6. Escribe tests, **sin abrir ventana**, de `Overlaps`, de la normalización de la
+   diagonal y de `clamp`. Son funciones puras: el test es una tabla de casos.
 
 Criterio de aceptación: puedes predecir si un golpe conecta mirando las cajas
 dibujadas, y el jugador no atraviesa paredes ni se queda pegado.
 
-## 11. Referencias
+## 12. Referencias
 
 - `geom.go` para transformaciones (no para colisiones: usa tu propia matemática).
 - `vector` para dibujar cajas de debug.

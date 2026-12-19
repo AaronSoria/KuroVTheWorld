@@ -5,6 +5,16 @@ oleadas, menús y guardado, el desorden se convierte en el principal enemigo. Es
 capítulo propone una arquitectura mínima, explícita y fácil de testear. No es la
 única válida; sí es una que escala sin obligarte a reescribirlo todo.
 
+> **De dónde venimos y a dónde vamos.** En el capítulo 01 tenías un jugador suelto
+> dentro de `Game`. Aquí ese jugador pasa a ser una `Entity` dentro de un `World`,
+> y —la idea clave del capítulo— el `World` se **desacopla de Ebitengine**: recibe
+> un `InputState` en vez de llamar a `ebiten.IsKeyPressed`. Eso es lo que te
+> permite *testear la lógica sin abrir ventana*, que es justo lo que piden los
+> ejercicios de los capítulos 04, 05 y 06. El ejemplo de la sección 10 es el
+> **esqueleto ejecutable** donde todo lo demás encaja: escenas (título → juego →
+> pausa), un `World` con su `Update(InputState)` y un adaptador de entrada. Léelo
+> como el `main.go` al que irás añadiendo movimiento, combate y oleadas.
+
 ## 1. Estructura de paquetes
 
 ```text
@@ -471,21 +481,303 @@ func LoadAssets() (*Assets, error) {
 | Tests imposibles de escribir | Lógica acoplada a `ebiten.IsKeyPressed` |
 | Se pierde el input al pausar | No actualizar el buffer o consumirlo dos veces |
 
-## 10. Ejercicio del capítulo
+## 10. Ejemplo completo: el esqueleto jugable
 
-1. Crea la estructura de paquetes anterior con `cmd/game` y `internal/game`.
-2. Implementa `Game`, `Scene`, `TitleScene` y `PlayScene` con transición.
-3. Define `Vec3`, `Entity`, `World` y el orden de `Update` con funciones vacías.
-4. Haz que `PlayScene` cree un jugador y un enemigo y los dibuje como cajas.
-5. Añade un `InputState` y un adaptador que lea teclado y gamepad.
-6. Escribe un test que cree un `World`, llame a `Update` con un input y compruebe
-   que la posición cambió. El test no debe abrir ventana.
-7. Añade un contador de entidades y un toggle de debug.
+Este programa reúne la arquitectura del capítulo en algo ejecutable: dos escenas
+(título y juego) con transición explícita, un `World` que **recibe un
+`InputState`** en lugar de leer el teclado, un adaptador que traduce teclado a
+`InputState`, y una pausa que detiene la *simulación* sin detener el *bucle*. El
+jugador y un enemigo se dibujan como cajas. Es el punto en el que encajan los
+capítulos siguientes: el movimiento fino (04), el combate (05) y las oleadas (06)
+entran todos dentro de `World.Update`.
+
+Para que quepa en un archivo está simplificado respecto a la estructura de
+paquetes de la sección 1 (todo en `package main`) y `Vec3` se reduce a `X, Y`. La
+separación que importa —simulación sin Ebitengine— es real y es lo que hace
+testeable el `World`.
+
+```go
+package main
+
+import (
+	"fmt"
+	"image/color"
+	"log"
+	"math"
+
+	"github.com/hajimehoshi/ebiten/v2"
+	"github.com/hajimehoshi/ebiten/v2/ebitenutil"
+	"github.com/hajimehoshi/ebiten/v2/inpututil"
+	"github.com/hajimehoshi/ebiten/v2/vector"
+)
+
+const (
+	ScreenWidth  = 480
+	ScreenHeight = 270
+)
+
+// ===== Simulación: NO conoce Ebitengine, por eso se puede testear ============
+
+type Team int
+
+const (
+	TeamPlayer Team = iota
+	TeamEnemy
+)
+
+// Entity: (X, Y) son los pies; Y es profundidad. W/D es el cuerpo en el suelo.
+type Entity struct {
+	ID        int
+	Team      Team
+	X, Y      float64
+	W, D      float64
+	Facing    int
+	WalkSpeed float64
+	Alive     bool
+}
+
+// InputState es la ÚNICA entrada del mundo. El mundo nunca llama a ebiten.*.
+type InputState struct {
+	MoveX, MoveY  float64 // [-1, 1]
+	AttackPressed bool
+}
+
+type World struct {
+	Tick       int64
+	Player     *Entity
+	Entities   []*Entity
+	MinX, MaxX float64
+	MinY, MaxY float64
+}
+
+func NewWorld() *World {
+	p := &Entity{ID: 1, Team: TeamPlayer, X: 120, Y: 200, W: 16, D: 14, Facing: 1, WalkSpeed: 2.5, Alive: true}
+	e := &Entity{ID: 2, Team: TeamEnemy, X: 320, Y: 200, W: 16, D: 14, Facing: -1, WalkSpeed: 2.0, Alive: true}
+	return &World{
+		Player:   p,
+		Entities: []*Entity{p, e},
+		MinX:     8, MaxX: ScreenWidth - 8,
+		MinY: 150, MaxY: 250,
+	}
+}
+
+// Update avanza la simulación un tick. Es pura respecto a Ebitengine: solo
+// depende de in, así que un test la llama directamente, sin abrir ventana.
+func (w *World) Update(in InputState) {
+	w.Tick++
+	dx, dy := in.MoveX, in.MoveY
+	if l := math.Hypot(dx, dy); l > 1 { // diagonal normalizada
+		dx, dy = dx/l, dy/l
+	}
+	p := w.Player
+	p.X += dx * p.WalkSpeed
+	p.Y += dy * p.WalkSpeed
+	if dx > 0 {
+		p.Facing = 1
+	} else if dx < 0 {
+		p.Facing = -1
+	}
+	w.clamp(p)
+}
+
+func (w *World) clamp(e *Entity) {
+	hw, hd := e.W/2, e.D/2
+	e.X = math.Max(w.MinX+hw, math.Min(w.MaxX-hw, e.X))
+	e.Y = math.Max(w.MinY+hd, math.Min(w.MaxY-hd, e.Y))
+}
+
+// ===== Adaptador de entrada: el único sitio que lee teclado ==================
+
+func readInput() InputState {
+	var in InputState
+	if ebiten.IsKeyPressed(ebiten.KeyA) || ebiten.IsKeyPressed(ebiten.KeyArrowLeft) {
+		in.MoveX -= 1
+	}
+	if ebiten.IsKeyPressed(ebiten.KeyD) || ebiten.IsKeyPressed(ebiten.KeyArrowRight) {
+		in.MoveX += 1
+	}
+	if ebiten.IsKeyPressed(ebiten.KeyW) || ebiten.IsKeyPressed(ebiten.KeyArrowUp) {
+		in.MoveY -= 1
+	}
+	if ebiten.IsKeyPressed(ebiten.KeyS) || ebiten.IsKeyPressed(ebiten.KeyArrowDown) {
+		in.MoveY += 1
+	}
+	in.AttackPressed = inpututil.IsKeyJustPressed(ebiten.KeyJ)
+	return in
+}
+
+// ===== Escenas: transiciones explícitas ======================================
+
+type Scene interface {
+	Update() (Scene, error) // devuelve la siguiente escena, o nil para quedarse
+	Draw(screen *ebiten.Image)
+}
+
+type TitleScene struct{}
+
+func (s *TitleScene) Update() (Scene, error) {
+	if inpututil.IsKeyJustPressed(ebiten.KeyEnter) {
+		return NewPlayScene(), nil
+	}
+	return nil, nil
+}
+
+func (s *TitleScene) Draw(screen *ebiten.Image) {
+	screen.Fill(color.RGBA{0x10, 0x10, 0x18, 0xff})
+	ebitenutil.DebugPrint(screen, "MI BEAT 'EM UP\n\nENTER para empezar")
+}
+
+type PlayScene struct {
+	world  *World
+	paused bool
+}
+
+func NewPlayScene() *PlayScene { return &PlayScene{world: NewWorld()} }
+
+func (s *PlayScene) Update() (Scene, error) {
+	if inpututil.IsKeyJustPressed(ebiten.KeyEscape) {
+		s.paused = !s.paused // pausa = detener la simulación, no el bucle
+	}
+	if !s.paused {
+		s.world.Update(readInput())
+	}
+	return nil, nil
+}
+
+func (s *PlayScene) Draw(screen *ebiten.Image) {
+	screen.Fill(color.RGBA{0x14, 0x16, 0x1c, 0xff})
+	w := s.world
+	vector.StrokeRect(screen, float32(w.MinX), float32(w.MinY),
+		float32(w.MaxX-w.MinX), float32(w.MaxY-w.MinY), 1,
+		color.RGBA{0x30, 0x60, 0x30, 0xff}, false)
+	for _, e := range w.Entities {
+		clr := color.RGBA{0x4a, 0xa3, 0xff, 0xff}
+		if e.Team == TeamEnemy {
+			clr = color.RGBA{0xff, 0x5a, 0x5a, 0xff}
+		}
+		vector.StrokeRect(screen, float32(e.X-e.W/2), float32(e.Y-e.D/2),
+			float32(e.W), float32(e.D), 1, clr, false)
+	}
+	msg := fmt.Sprintf("WASD mover  ESC pausa\ntick=%d  jugador (%.0f, %.0f)",
+		w.Tick, w.Player.X, w.Player.Y)
+	if s.paused {
+		msg += "\n\n== PAUSA =="
+	}
+	ebitenutil.DebugPrint(screen, msg)
+}
+
+// ===== Game: solo enruta a la escena actual ==================================
+
+type Game struct{ scene Scene }
+
+func (g *Game) Update() error {
+	next, err := g.scene.Update()
+	if err != nil {
+		return err
+	}
+	if next != nil {
+		g.scene = next
+	}
+	return nil
+}
+
+func (g *Game) Draw(screen *ebiten.Image) { g.scene.Draw(screen) }
+
+func (g *Game) Layout(outsideWidth, outsideHeight int) (int, int) {
+	return ScreenWidth, ScreenHeight
+}
+
+func main() {
+	ebiten.SetWindowSize(ScreenWidth*2, ScreenHeight*2)
+	ebiten.SetWindowTitle("Cap 02 — arquitectura")
+	if err := ebiten.RunGame(&Game{scene: &TitleScene{}}); err != nil {
+		log.Fatal(err)
+	}
+}
+```
+
+Fíjate en los límites de responsabilidad: `Game` no sabe de jugadores, solo de
+escenas; `PlayScene` no lee el teclado, llama a `readInput`; y `World` no sabe que
+existe Ebitengine. Esa última frontera es la que vale oro: gracias a ella, el test
+de abajo existe.
+
+### El test que la arquitectura hace posible
+
+Como `World.Update` solo depende de su `InputState`, el ejercicio de «crea un
+mundo, dale un input y comprueba que se movió» es trivial y corre en milisegundos.
+Guárdalo como `world_test.go` y ejecútalo con `go test`:
+
+```go
+package main
+
+import "testing"
+
+// El test que pide el ejercicio: crear un World, llamar a Update con un input y
+// comprobar que la posición cambió. No abre ventana ni llama a ebiten.*.
+func TestWorldUpdateMuevePorInput(t *testing.T) {
+	w := NewWorld()
+	x0 := w.Player.X
+	w.Update(InputState{MoveX: 1})
+	if w.Player.X <= x0 {
+		t.Fatalf("con MoveX=1 la X es %.2f; esperaba > %.2f", w.Player.X, x0)
+	}
+	if w.Tick != 1 {
+		t.Fatalf("Tick = %d; esperaba 1", w.Tick)
+	}
+	if w.Player.Facing != 1 {
+		t.Fatalf("Facing = %d; esperaba 1", w.Player.Facing)
+	}
+}
+
+func TestWorldDiagonalNoEsMasRapida(t *testing.T) {
+	straight := NewWorld()
+	x0 := straight.Player.X
+	straight.Update(InputState{MoveX: 1})
+	recto := straight.Player.X - x0
+
+	diag := NewWorld()
+	diag.Update(InputState{MoveX: 1, MoveY: 1})
+	diagonal := diag.Player.X - x0
+
+	if diagonal > recto+1e-9 {
+		t.Fatalf("la diagonal avanzó %.4f en X y recto %.4f; no debería ser mayor", diagonal, recto)
+	}
+}
+
+func TestWorldClampDentroDeLaFranja(t *testing.T) {
+	w := NewWorld()
+	for i := 0; i < 1000; i++ { // empuja a la esquina mucho rato
+		w.Update(InputState{MoveX: 1, MoveY: 1})
+	}
+	if w.Player.X > w.MaxX-w.Player.W/2+1e-9 {
+		t.Fatalf("el jugador salió por la derecha: X = %.2f, max = %.2f", w.Player.X, w.MaxX)
+	}
+	if w.Player.Y > w.MaxY-w.Player.D/2+1e-9 {
+		t.Fatalf("el jugador salió por abajo: Y = %.2f, max = %.2f", w.Player.Y, w.MaxY)
+	}
+}
+```
+
+## 11. Ejercicio del capítulo
+
+Parte del ejemplo de la sección 10 y hazlo crecer hacia la estructura «de verdad»:
+
+1. Mueve el código a la estructura de paquetes de la sección 1 (`cmd/game` +
+   `internal/game`). El `main` queda mínimo; el resto va a `internal/game`.
+2. Añade una tercera escena de **pausa** como menú superpuesto (o mantén la bandera
+   `paused` pero dibuja un menú con opciones Reanudar / Salir).
+3. Amplía `InputState` con `Jump`, `Block` y los bordes (`AttackPressed`,
+   `JumpPressed`) y haz que el adaptador lea **también gamepad** (mapeo estándar).
+4. Convierte `Update` en el orden de sistemas de la sección 4 con funciones aún
+   vacías (`updatePlayer`, `updateEnemies`, `integrateMovement`, ...).
+5. Añade un contador de entidades y un toggle de debug (F1).
+6. Amplía `world_test.go`: un input nulo no mueve al jugador; dos ticks avanzan el
+   doble que uno; `clamp` respeta también el borde izquierdo y superior.
 
 Criterio de aceptación: puedes cambiar el input del jugador en un test sin tocar
 Ebitengine, y las escenas no se conocen entre sí más que por la interfaz.
 
-## 11. Referencias
+## 12. Referencias
 
 - `examples/2048` para separar `Game`, `Board` e `Input`.
 - `examples/platformer` para un bucle mínimo.

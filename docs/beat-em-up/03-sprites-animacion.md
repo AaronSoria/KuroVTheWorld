@@ -175,6 +175,13 @@ Para ordenar por profundidad y para que la sombra coincida, el punto de referenc
 de un personaje debe ser **el centro de sus pies** en el suelo. No el centro del
 sprite, no la esquina superior izquierda.
 
+> Esto es exactamente lo que hacía el rectángulo del capítulo 01: su posición
+> `(x, y)` eran los pies, y al dibujar restábamos `ancho/2` en X y `alto` en Y.
+> `drawEntity` es ese mismo `draw`, con dos cambios: pinta un `frame` en vez de un
+> rectángulo (con `GeoM` en lugar de `vector`) y espeja con `Scale(-1, 1)` en vez
+> de mover un punto. La lógica de movimiento (`update`) no cambia nada: el sprite
+> es solo una forma distinta de *mostrar* la misma posición.
+
 ```go
 func drawEntity(dst *ebiten.Image, sheet *ebiten.Image, e *Entity, cam Camera) {
 	if e.Anim.Current == nil {

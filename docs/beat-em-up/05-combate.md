@@ -5,6 +5,14 @@ golpe tiene peso, cada ataque se puede leer y el jugador entiende por qué ha
 acertado o fallado. La implementación se apoya en tres ideas: **frame data**,
 **máquina de estados** y **resolución determinista de impactos**.
 
+> **De dónde venimos.** El capítulo 04 te dio cuerpos, hitboxes y detección de
+> solape; aquí les damos *significado*: cuánto dura un golpe, cuánto duele y qué
+> le pasa a quien lo recibe. Igual que antes, lo prototipamos **con rectángulos**:
+> el ejemplo de la sección 12 es un jugador-caja que golpea a un enemigo-caja, y
+> en él puedes *sentir* el hitstop y el knockback sin un solo sprite. Si ese
+> prototipo se siente bien, vestirlo con animación (capítulo 03) es trivial; si no,
+> ningún sprite lo va a salvar.
+
 ## 1. Frame data: el vocabulario
 
 Cada ataque se describe con ticks (a 60 TPS):
@@ -747,27 +755,386 @@ hay tensión. Ajusta vida y daño antes de añadir más enemigos.
 | El jugador no puede reaccionar | Startup demasiado corto o sin telegraph |
 | El daño depende del orden | Se resuelve dentro del recorrido |
 
-## 12. Ejercicio del capítulo
+## 12. Ejemplo completo: un golpe con peso
 
-1. Implementa `Move`, `IsActive` y la tabla de tres ataques.
-2. Implementa `StartAttack`, `AdvanceAttack` y la transición a `Idle`.
-3. Recoge impactos y resuelve daño una sola vez por objetivo y ataque.
-4. Añade hitstop, hitstun y knockback; comprueba que se sienten distintos en un
-   golpe ligero y uno pesado.
-5. Añade bloqueo con `Blockstun` y daño de chip.
-6. Implementa el buffer de ataque y el combo `jab → jab2 → finisher`.
-7. Crea un enemigo con `Approach`, `Wait` y `Attack`, y un token global de 2.
-8. Escribe tests:
-   - un ataque activo golpea una sola vez;
-   - un ataque en recovery no golpea;
-   - bloquear de frente reduce el daño;
-   - el hitstop se decrementa y no se acumula sin límite.
-9. Ajusta la tabla hasta que un enemigo básico muera en 3–5 combos.
+Antes de la tabla de tres ataques, el bloqueo y la IA, conviene tener **un solo
+golpe que se sienta bien**. Este programa es justo eso: un jugador-caja que lanza
+un `jab` contra un enemigo-caja. Implementa el frame data (sección 1), la máquina
+de estados mínima (sección 3), el pipeline recoger→resolver→aplicar (sección 4) y
+el hitstop (sección 5). Se ejecuta tal cual; muévete con A/D y golpea con J.
+
+Observa en pantalla las fases del ataque (startup/active/recovery), la hitbox roja
+apareciendo **solo** en los ticks activos, el destello blanco del hitstop y el
+knockback. Todo esto es el prototipo en rectángulos del que habla la introducción.
+
+```go
+package main
+
+import (
+	"fmt"
+	"image/color"
+	"log"
+	"math"
+
+	"github.com/hajimehoshi/ebiten/v2"
+	"github.com/hajimehoshi/ebiten/v2/ebitenutil"
+	"github.com/hajimehoshi/ebiten/v2/inpututil"
+	"github.com/hajimehoshi/ebiten/v2/vector"
+)
+
+const (
+	screenWidth  = 480
+	screenHeight = 270
+	groundY      = 200.0
+	bodyW        = 16.0
+	bodyH        = 32.0
+	walkSpeed    = 2.0
+)
+
+// ---- Frame data -------------------------------------------------------------
+
+type Move struct {
+	Startup, Active, Recovery int
+	Damage, Hitstun, Hitstop  int
+	Knockback                 float64
+	HitOffsetX, HitWidth      float64 // hitbox relativa a los pies, se espeja con Facing
+}
+
+func (m *Move) Total() int          { return m.Startup + m.Active + m.Recovery }
+func (m *Move) IsActive(t int) bool { return t >= m.Startup && t < m.Startup+m.Active }
+
+func (m *Move) phase(t int) string {
+	switch {
+	case t < m.Startup:
+		return "startup"
+	case t < m.Startup+m.Active:
+		return "ACTIVE"
+	case t < m.Total():
+		return "recovery"
+	default:
+		return "-"
+	}
+}
+
+var jab = &Move{
+	Startup: 6, Active: 3, Recovery: 12,
+	Damage: 8, Hitstun: 18, Hitstop: 6, Knockback: 3.0,
+	HitOffsetX: 22, HitWidth: 26,
+}
+
+// ---- Entidades --------------------------------------------------------------
+
+type state int
+
+const (
+	stIdle state = iota
+	stAttack
+	stHurt
+)
+
+type entity struct {
+	x      float64 // pies (centro-abajo), eje lateral
+	vx     float64
+	facing int
+	health int
+	st     state
+
+	move     *Move
+	moveTick int
+	moveHit  bool
+
+	hurt    int // ticks de hitstun restantes
+	hitstop int
+}
+
+func (e *entity) bodyBox() (x0, y0, x1, y1 float64) {
+	return e.x - bodyW/2, groundY - bodyH, e.x + bodyW/2, groundY
+}
+
+func (e *entity) hitBox() (x0, y0, x1, y1 float64) {
+	cx := e.x + float64(e.facing)*e.move.HitOffsetX
+	return cx - e.move.HitWidth/2, groundY - 28, cx + e.move.HitWidth/2, groundY - 8
+}
+
+func overlap(ax0, ay0, ax1, ay1, bx0, by0, bx1, by1 float64) bool {
+	return ax0 < bx1 && bx0 < ax1 && ay0 < by1 && by0 < ay1
+}
+
+// ---- Juego ------------------------------------------------------------------
+
+type Game struct {
+	player entity
+	enemy  entity
+}
+
+func newGame() *Game {
+	return &Game{
+		player: entity{x: 150, facing: 1, health: 100},
+		enemy:  entity{x: 300, facing: -1, health: 40},
+	}
+}
+
+func (g *Game) Update() error {
+	if !ebiten.IsFocused() {
+		return nil
+	}
+	g.updatePlayer()
+	g.updateHurt(&g.enemy)
+	g.collectAndResolve()
+	// Hitstop congela el AVANCE del ataque, pero se aplicó tras resolver el golpe.
+	if g.player.hitstop > 0 {
+		g.player.hitstop--
+	} else {
+		g.advanceAttack(&g.player)
+	}
+	if g.enemy.hitstop > 0 {
+		g.enemy.hitstop--
+	}
+	return nil
+}
+
+func (g *Game) updatePlayer() {
+	p := &g.player
+	if p.hitstop > 0 {
+		return
+	}
+	// Atacar: solo si puede actuar (aquí: estado Idle).
+	if p.st == stIdle && inpututil.IsKeyJustPressed(ebiten.KeyJ) {
+		p.st = stAttack
+		p.move = jab
+		p.moveTick = 0
+		p.moveHit = false
+		return
+	}
+	// Moverse solo en Idle (no durante el ataque).
+	if p.st == stIdle {
+		p.vx = 0
+		if ebiten.IsKeyPressed(ebiten.KeyA) || ebiten.IsKeyPressed(ebiten.KeyArrowLeft) {
+			p.vx, p.facing = -walkSpeed, -1
+		}
+		if ebiten.IsKeyPressed(ebiten.KeyD) || ebiten.IsKeyPressed(ebiten.KeyArrowRight) {
+			p.vx, p.facing = walkSpeed, 1
+		}
+		p.x += p.vx
+		p.x = math.Max(bodyW/2, math.Min(screenWidth-bodyW/2, p.x))
+	}
+}
+
+func (g *Game) advanceAttack(e *entity) {
+	if e.st != stAttack {
+		return
+	}
+	e.moveTick++
+	if e.moveTick >= e.move.Total() {
+		e.st = stIdle
+		e.move = nil
+		e.moveTick = 0
+	}
+}
+
+func (g *Game) updateHurt(e *entity) {
+	if e.hitstop > 0 || e.st != stHurt {
+		return
+	}
+	if e.hurt > 0 {
+		e.hurt--
+	}
+	e.x += e.vx
+	e.vx *= 0.85
+	if math.Abs(e.vx) < 0.05 {
+		e.vx = 0
+	}
+	e.x = math.Max(bodyW/2, math.Min(screenWidth-bodyW/2, e.x))
+	if e.hurt == 0 {
+		e.st = stIdle
+	}
+}
+
+func (g *Game) collectAndResolve() {
+	a, t := &g.player, &g.enemy
+	if a.st != stAttack || a.move == nil || !a.move.IsActive(a.moveTick) {
+		return
+	}
+	if a.moveHit || t.health <= 0 { // un golpe conecta una sola vez
+		return
+	}
+	ax0, ay0, ax1, ay1 := a.hitBox()
+	tx0, ty0, tx1, ty1 := t.bodyBox()
+	if !overlap(ax0, ay0, ax1, ay1, tx0, ty0, tx1, ty1) {
+		return
+	}
+	// Aplicar el golpe.
+	a.moveHit = true
+	t.health -= a.move.Damage
+	if t.health < 0 {
+		t.health = 0
+	}
+	dir := 1.0
+	if t.x < a.x {
+		dir = -1
+	}
+	t.st = stHurt
+	t.hurt = a.move.Hitstun
+	t.vx = dir * a.move.Knockback
+	// Hitstop a ambos: ese es el "peso" del impacto.
+	a.hitstop = max(a.hitstop, a.move.Hitstop)
+	t.hitstop = max(t.hitstop, a.move.Hitstop)
+}
+
+func rect(dst *ebiten.Image, x0, y0, x1, y1 float64, clr color.Color) {
+	vector.DrawFilledRect(dst, float32(math.Round(x0)), float32(math.Round(y0)),
+		float32(math.Round(x1-x0)), float32(math.Round(y1-y0)), clr, false)
+}
+
+func (g *Game) Draw(screen *ebiten.Image) {
+	screen.Fill(color.RGBA{0x16, 0x16, 0x1e, 0xff})
+	vector.StrokeLine(screen, 0, groundY, screenWidth, groundY, 1,
+		color.RGBA{0x40, 0x40, 0x4a, 0xff}, false)
+
+	// Jugador: color según estado.
+	pc := color.RGBA{0x4a, 0xa3, 0xff, 0xff}
+	if g.player.st == stAttack {
+		pc = color.RGBA{0xff, 0xd0, 0x4a, 0xff}
+	}
+	if g.player.hitstop > 0 {
+		pc = color.RGBA{0xff, 0xff, 0xff, 0xff}
+	}
+	px0, py0, px1, py1 := g.player.bodyBox()
+	rect(screen, px0, py0, px1, py1, pc)
+
+	// Enemigo: destella al recibir daño.
+	ec := color.RGBA{0xff, 0x5a, 0x5a, 0xff}
+	if g.enemy.st == stHurt && (g.enemy.hurt/2)%2 == 0 {
+		ec = color.RGBA{0xff, 0xff, 0xff, 0xff}
+	}
+	ex0, ey0, ex1, ey1 := g.enemy.bodyBox()
+	rect(screen, ex0, ey0, ex1, ey1, ec)
+
+	// Barra de vida del enemigo.
+	rect(screen, g.enemy.x-20, groundY-bodyH-8, g.enemy.x-20+40*float64(g.enemy.health)/40, groundY-bodyH-4,
+		color.RGBA{0x40, 0xff, 0x60, 0xff})
+
+	// Hitbox activa (rojo), solo en los ticks activos.
+	if g.player.st == stAttack && g.player.move.IsActive(g.player.moveTick) {
+		hx0, hy0, hx1, hy1 := g.player.hitBox()
+		vector.StrokeRect(screen, float32(hx0), float32(hy0), float32(hx1-hx0), float32(hy1-hy0),
+			1, color.RGBA{0xff, 0x30, 0x30, 0xff}, false)
+	}
+
+	phase, tick := "-", 0
+	if g.player.st == stAttack {
+		phase, tick = g.player.move.phase(g.player.moveTick), g.player.moveTick
+	}
+	ebitenutil.DebugPrint(screen, fmt.Sprintf(
+		"A/D mover  J atacar\nestado=%d  moveTick=%d  fase=%s\nhitstop=%d  enemigoHP=%d  enemigoHurt=%d",
+		g.player.st, tick, phase, g.player.hitstop, g.enemy.health, g.enemy.hurt))
+}
+
+func (g *Game) Layout(w, h int) (int, int) { return screenWidth, screenHeight }
+
+func main() {
+	ebiten.SetWindowSize(screenWidth*2, screenHeight*2)
+	ebiten.SetWindowTitle("Cap 05 — un golpe con peso")
+	if err := ebiten.RunGame(newGame()); err != nil {
+		log.Fatal(err)
+	}
+}
+```
+
+Fíjate en el **orden** dentro de `Update`: se detecta el golpe con el `moveTick`
+actual y *después* se avanza el ataque; el hitstop se decrementa antes de avanzar,
+así un impacto congela de verdad. Cambia `jab.Startup` a 1 y verás por qué un
+startup corto se siente injusto; sube `Hitstop` a 20 y el golpe se vuelve pastoso.
+Ese «tocar números y sentir el cambio» es el trabajo real del capítulo.
+
+### El test que la guía siempre te pide
+
+El combate es matemática de ticks: se presta a tests que corren **sin ventana** y
+fijan el comportamiento para que un ajuste futuro no lo rompa. Guarda esto como
+`combat_test.go` junto al ejemplo y ejecútalo con `go test`:
+
+```go
+package main
+
+import "testing"
+
+func TestMoveIsActive(t *testing.T) {
+	// jab: startup=6, active=3, recovery=12. Activo en los ticks 6, 7, 8.
+	cases := []struct {
+		tick int
+		want bool
+	}{
+		{0, false}, {5, false}, {6, true}, {8, true}, {9, false}, {20, false},
+	}
+	for _, c := range cases {
+		if got := jab.IsActive(c.tick); got != c.want {
+			t.Errorf("IsActive(%d) = %v; quiero %v", c.tick, got, c.want)
+		}
+	}
+}
+
+func TestGolpeConectaUnaSolaVez(t *testing.T) {
+	g := newGame()
+	g.player.x, g.player.facing = 150, 1
+	g.enemy.x, g.enemy.health = 180, 40 // dentro del alcance del jab
+	g.player.st = stAttack
+	g.player.move = jab
+	g.player.moveTick = jab.Startup // primer tick activo
+
+	g.collectAndResolve()
+	if g.enemy.health != 40-jab.Damage {
+		t.Fatalf("tras un golpe HP = %d; quiero %d", g.enemy.health, 40-jab.Damage)
+	}
+	// Segundo tick activo: no debe volver a golpear (moveHit ya es true).
+	g.collectAndResolve()
+	if g.enemy.health != 40-jab.Damage {
+		t.Fatalf("el golpe conectó dos veces: HP = %d", g.enemy.health)
+	}
+}
+
+func TestRecoveryNoGolpea(t *testing.T) {
+	g := newGame()
+	g.player.x, g.player.facing = 150, 1
+	g.enemy.x, g.enemy.health = 180, 40
+	g.player.st = stAttack
+	g.player.move = jab
+	g.player.moveTick = jab.Startup + jab.Active // ya en recovery
+
+	g.collectAndResolve()
+	if g.enemy.health != 40 {
+		t.Fatalf("golpeó en recovery: HP = %d; quiero 40", g.enemy.health)
+	}
+}
+```
+
+Estos tres tests cubren los dos primeros puntos de la lista de tests del ejercicio.
+Los demás (bloqueo reduce daño, hitstop no se acumula) son del mismo molde: monta
+el estado, llama a la función, comprueba el número.
+
+## 13. Ejercicio del capítulo
+
+Parte del ejemplo de la sección 12 (jugador y enemigo como cajas) y amplíalo:
+
+1. Convierte el `jab` suelto en la tabla de tres ataques (`jab → jab2 → finisher`)
+   con `Next` y `CancelFrom`, y encadénalos solo si el anterior conectó
+   (`MoveHit`).
+2. Añade el buffer de ataque (sección 8) para que pulsar J unos ticks antes de
+   poder cancelar cuente.
+3. Haz que el enemigo **también** actúe: dale `Approach`, `Wait` y `Attack`, y un
+   token global de 2 para que no todos ataquen a la vez.
+4. Añade bloqueo con `Blockstun` y daño de chip; comprueba que no se puede bloquear
+   por la espalda.
+5. Dale al golpe ligero y al pesado un `Hitstop`/`Knockback` distintos y ajústalos
+   hasta que se *sientan* distintos.
+6. Amplía los tests de la sección anterior: bloquear de frente reduce el daño; el
+   hitstop se decrementa y no se acumula sin límite.
+7. Ajusta la tabla hasta que un enemigo básico muera en 3–5 combos (mide el TTK de
+   la sección 10).
 
 Criterio de aceptación: puedes explicar, tick a tick, qué ocurre desde que pulsas
 el botón hasta que el enemigo cae, y el debug muestra exactamente esos ticks.
 
-## 13. Referencias
+## 14. Referencias
 
 - `inpututil` para bordes de teclado/gamepad.
 - `examples/platformer` para gravedad y estados simples.
