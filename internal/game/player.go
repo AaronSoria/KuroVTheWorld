@@ -1,21 +1,18 @@
-package main
+package game
 
 import (
 	"bytes"
-	"fmt"
 	"image"
-	"image/color"
 	"log"
 	"math"
 
 	"github.com/hajimehoshi/ebiten/v2"
-	"github.com/hajimehoshi/ebiten/v2/ebitenutil"
 	"github.com/hajimehoshi/ebiten/v2/examples/resources/images"
 )
 
 const (
-	screenWidth  = 480
-	screenHeight = 270
+	//ScreenWidth  = 480
+	//ScreenHeight = 270
 
 	frameWidth  = 32
 	frameHeight = 32
@@ -81,8 +78,8 @@ func (p *player) update() {
 	}
 
 	// 5. Límites de la pantalla lógica, anclados en los pies.
-	p.x = math.Max(playerW/2, math.Min(p.x, screenWidth-playerW/2)) // actualizo la posicion del jugador
-	p.y = math.Max(playerH, math.Min(p.y, screenHeight))            // actualizo la posicion del jugador
+	p.x = math.Max(playerW/2, math.Min(p.x, ScreenWidth-playerW/2)) // actualizo la posicion del jugador
+	p.y = math.Max(playerH, math.Min(p.y, ScreenWidth))             // actualizo la posicion del jugador
 }
 
 func (p *player) draw(dst *ebiten.Image) {
@@ -107,36 +104,10 @@ func (p *player) draw(dst *ebiten.Image) {
 
 }
 
-type Game struct {
-	player player
-}
-
-func (g *Game) Update() error {
-	if !ebiten.IsFocused() { // no simular sin foco
-		return nil
-	}
-	g.player.update()
-	return nil
-}
-
-func (g *Game) Draw(screen *ebiten.Image) {
-	screen.Fill(color.RGBA{0x18, 0x18, 0x20, 0xff})
-	g.player.draw(screen)
-	ebitenutil.DebugPrint(screen, fmt.Sprintf(
-		"TPS %.0f  FPS %.0f\npies: (%.1f, %.1f)  vel: (%.2f, %.2f)",
-		ebiten.ActualTPS(), ebiten.ActualFPS(),
-		g.player.x, g.player.y, g.player.vx, g.player.vy))
-}
-
-func (g *Game) Layout(outsideWidth, outsideHeight int) (int, int) {
-	return screenWidth, screenHeight
-}
-
-func main() {
-	g := &Game{player: player{x: screenWidth / 2, y: screenHeight / 2, facing: 1}}
-	ebiten.SetWindowSize(screenWidth*2, screenHeight*2)
-	ebiten.SetWindowTitle("Cap 01 — jugador de prueba")
-	if err := ebiten.RunGame(g); err != nil {
-		log.Fatal(err)
+func NewPlayer(x float64, y float64, facing int) *player {
+	return &player{
+		x:      x,
+		y:      y,
+		facing: facing,
 	}
 }
